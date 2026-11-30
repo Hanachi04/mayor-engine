@@ -20,7 +20,7 @@ Research-oriented trading **signal** engine with multi-timeframe rules, adaptive
 ## Architecture
 
 ```
-GitHub Actions schedule
+GitHub Actions (manual dispatch; CI on push/PR)
   → engine/scan.js (core filters, MTF, risk, adaptation, shadow log)
   → data/tracked.json
   → performance_report / auto_status → docs/STATUS.md
@@ -99,11 +99,11 @@ Balanced/momentum/breakout remain available for research comparison.
 
 ## GitHub Actions
 
-- `mayor.yml` — main signal scan
-- `scalper.yml` — futures scalper
-- `auto-status.yml` — STATUS docs (manual `workflow_dispatch`)
-- `daily/weekly/monthly-report.yml` — performance JSON
-- `ci.yml` — `npm test` on push/PR
+- `mayor.yml` — main signal scan (`workflow_dispatch` only; no scheduled runs)
+- `scalper.yml`, `engine4-forward.yml` — manual dispatch only
+- `auto-status.yml`, `daily/weekly/monthly-report.yml` — manual dispatch only; report schedules are frozen
+- `ci.yml` — `npm test` on pushes to `main`, pull requests, or manual dispatch
+- `pages.yml` — deploys on pushes to `gh-pages` or manual dispatch
 
 Secrets: `TELEGRAM_TOKEN`, `TELEGRAM_CHAT` (optional per workflow).
 
