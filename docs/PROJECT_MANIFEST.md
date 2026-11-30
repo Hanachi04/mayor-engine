@@ -2,8 +2,8 @@
 
 ## التشغيل السحابي
 
-- `.github/workflows/mayor.yml`: تشغيل المسح كل 30 دقيقة وحفظ `tracked.json`.
-- `.github/workflows/weekly-report.yml`: تقرير أسبوعي كل جمعة.
+- `.github/workflows/mayor.yml`: تشغيل يدوي عبر `workflow_dispatch`؛ لا يوجد جدول تلقائي مفعّل.
+- `.github/workflows/weekly-report.yml`: تشغيل يدوي فقط؛ الجدولة الأسبوعية غير مفعّلة.
 - `engine/scan.js`: كود المحرك السحابي الكامل.
 - `engine/weekly_report.js`: كود التقرير الأسبوعي.
 - `data/tracked.json`: قاعدة البيانات المسطحة للصفقات.
@@ -16,9 +16,9 @@
 ## الوثائق
 
 - `README.md`: دليل التشغيل والحماية والقياس.
-- `CLOUD_PRO_SPEC.md`: مواصفات الاستراتيجية وقواعدها.
+- `docs/architecture/CLOUD_PRO_SPEC.md`: مواصفات الاستراتيجية وقواعدها.
 - `خطة_تطوير_و_تحسين_MaYor.md`: خارطة التطوير السابقة.
-- `GOOGLE_SHEET_LINK.md`: خيار Google Sheets المؤجل.
+- `docs/integrations/GOOGLE_SHEET_LINK.md`: خيار Google Sheets المؤجل.
 
 ## ملاحظات أمنية
 
