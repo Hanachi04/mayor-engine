@@ -7,6 +7,16 @@ Needed by technicals.py and (for reflection context) by sentiment.py.
 
 Note: The data source is expected to be a flat list of candles with the
 following fields: open_time (Unix ms), open, high, low, close, volume.
+
+Data completeness contract (no invented values):
+  - volume is forwarded from the latest candle when present and numeric,
+    otherwise None and listed in missing_fields.
+  - market_cap has no source in the OHLCV file and is always None;
+    it is always listed in missing_fields so downstream agents can
+    distinguish data insufficiency from a real signal.
+  - data_status is "complete" only when volume and market_cap are both
+    present, "partial" when the snapshot carries technicals but lacks
+    one or both fundamentals fields, and "empty" when no candles exist.
 """
 import json
 import math
@@ -45,6 +55,17 @@ def load_snapshot(symbol: str = "BTCUSDT", as_of: int | None = None) -> dict:
     bb_upper, bb_mid, bb_lower = _compute_bollinger_bands(closes)
     volatility = _compute_volatility(closes)
 
+    volume = _as_float(latest.get("volume"))
+    # No source for market_cap in the OHLCV file; never invent it.
+    market_cap = None
+
+    missing_fields = []
+    if volume is None:
+        missing_fields.append("volume")
+    missing_fields.append("market_cap")
+
+    data_status = "complete" if not missing_fields else "partial"
+
     return {
         "symbol": symbol,
         "close_time": latest["open_time"],  # Candle close time (open_time of next candle).
@@ -59,7 +80,24 @@ def load_snapshot(symbol: str = "BTCUSDT", as_of: int | None = None) -> dict:
         "bb_mid": bb_mid,
         "bb_upper": bb_upper,
         "volatility": volatility,
+        "volume": volume,
+        "market_cap": market_cap,
+        "data_status": data_status,
+        "missing_fields": missing_fields,
     }
+
+
+def _as_float(value):
+    """Return float(value) when numeric and not NaN, otherwise None."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number):
+        return None
+    return number
 
 
 def _empty_snapshot(symbol: str) -> dict:
@@ -78,6 +116,17 @@ def _empty_snapshot(symbol: str) -> dict:
         "bb_mid": float("nan"),
         "bb_upper": float("nan"),
         "volatility": float("nan"),
+        "volume": None,
+        "market_cap": None,
+        "data_status": "empty",
+        "missing_fields": [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "market_cap",
+        ],
     }
 
 
