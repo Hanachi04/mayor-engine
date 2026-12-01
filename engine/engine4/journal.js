@@ -69,6 +69,11 @@ function defaultState() {
     seen_signal_ids: [],
     seen_trade_ids: [],
     notified_event_ids: [],
+    // Outbox for Telegram notifications: pending deliveries persisted
+    // before any network call so a crash cannot silently lose them.
+    // Reduces loss risk; cannot guarantee delivery and cannot prevent
+    // duplicates when the send outcome is ambiguous.
+    pending_notifications: [],
     equity: config.INITIAL_CAPITAL,
     peak_equity: config.INITIAL_CAPITAL,
     max_drawdown: 0,
@@ -79,31 +84,37 @@ function defaultState() {
 }
 
 function validateState(value) {
-  return (
-    value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    typeof value.equity === 'number' &&
-    typeof value.open_positions === 'object' &&
-    value.open_positions !== null &&
-    typeof value.pending_signals === 'object' &&
-    value.pending_signals !== null &&
-    Array.isArray(value.notified_event_ids)
-  );
+  if (!value) return false;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  if (typeof value.equity !== 'number') return false;
+  if (typeof value.open_positions !== 'object' || value.open_positions === null) return false;
+  if (typeof value.pending_signals !== 'object' || value.pending_signals === null) return false;
+  if (!Array.isArray(value.notified_event_ids)) return false;
+  // Backward compatibility: old state files predate pending_notifications.
+  // States without the field are valid; states with it must hold an array.
+  if (value.pending_notifications !== undefined && !Array.isArray(value.pending_notifications)) return false;
+  return true;
 }
 
 function loadState() {
   ensureDirs();
-  return readJsonWithBackup(statePath(), defaultState(), { validate: validateState });
+  // Normalize missing pending_notifications on old state files.
+  const value = readJsonWithBackup(statePath(), defaultState(), { validate: validateState });
+  if (!Array.isArray(value.pending_notifications)) value.pending_notifications = [];
+  return value;
 }
 
 function saveState(state) {
   ensureDirs();
+  if (!Array.isArray(state.pending_notifications)) state.pending_notifications = [];
   // Cap id lists to prevent unbounded growth
   for (const key of ['seen_signal_ids', 'seen_trade_ids', 'notified_event_ids']) {
     if (Array.isArray(state[key]) && state[key].length > 5000) {
       state[key] = state[key].slice(-3000);
     }
+  }
+  if (Array.isArray(state.pending_notifications) && state.pending_notifications.length > 1000) {
+    state.pending_notifications = state.pending_notifications.slice(-500);
   }
   // Atomic write with previous-value backup (engine/atomic_json.js), the
   // same helper used by every other engine state file. A crash mid-write
@@ -119,6 +130,46 @@ function hasSeen(state, listKey, id) {
 function markSeen(state, listKey, id) {
   if (!state[listKey]) state[listKey] = [];
   if (!state[listKey].includes(id)) state[listKey].push(id);
+}
+
+// --- pending_notifications helpers (Telegram outbox) ---
+
+function ensurePendingNotifications(state) {
+  if (!Array.isArray(state.pending_notifications)) state.pending_notifications = [];
+  return state.pending_notifications;
+}
+
+function findPendingNotification(state, eventId) {
+  if (!eventId) return null;
+  const list = ensurePendingNotifications(state);
+  return list.find((entry) => entry && entry.event_id === eventId) || null;
+}
+
+function enqueuePendingNotification(state, eventId, text) {
+  if (!eventId) return null;
+  if (hasSeen(state, 'notified_event_ids', eventId)) return null;
+  const existing = findPendingNotification(state, eventId);
+  if (existing) return existing;
+  const entry = {
+    event_id: eventId,
+    text,
+    status: 'pending',
+    attempts: 0,
+    lastAttemptAt: null,
+    nextAttemptAt: null,
+    createdAt: new Date().toISOString(),
+  };
+  ensurePendingNotifications(state).push(entry);
+  return entry;
+}
+
+function removePendingNotification(state, eventId) {
+  if (!eventId) return false;
+  const list = ensurePendingNotifications(state);
+  const idx = list.findIndex((entry) => entry && entry.event_id === eventId);
+  if (idx === -1) return false;
+  list.splice(idx, 1);
+  return true;
 }
 
 function recordSignal(signal) {
@@ -175,4 +226,9 @@ module.exports = {
   equityPath,
   statePath,
   defaultState,
+  validateState,
+  ensurePendingNotifications,
+  findPendingNotification,
+  enqueuePendingNotification,
+  removePendingNotification,
 };

@@ -16,6 +16,7 @@ const FILES = [
   'test/integration_pipeline.test.js',
   'test/heartbeat.test.js',
   'test/engine4/unit.test.js',
+  'test/engine4/notifications_outbox.test.js',
   'test/exit_and_edge.test.js',
   'test/binance_http.test.js',
   'test/atomic_json.test.js',

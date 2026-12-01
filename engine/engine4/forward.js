@@ -14,6 +14,9 @@ async function runOnce() {
   journal.ensureDirs();
   let state = journal.loadState();
   journal.audit('SYSTEM_RESTART', { mode: 'FORWARD_PAPER', equity: state.equity });
+  // Retry Telegram outbox entries that became due before new signals.
+  await notifications.retryPendingNotifications(state);
+  journal.saveState(state);
 
   const barsBySymbol = {};
   for (const symbol of config.SYMBOLS) {
