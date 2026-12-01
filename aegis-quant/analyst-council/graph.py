@@ -50,10 +50,16 @@ def council_decision_node(state: dict) -> dict:
 
     Decision: count bullish/bearish votes (using weights) and return majority.
     Risk: fixed at 2% per position (placeholder, can be overridden later).
+
+    Data-status handling: when fundamentals are partial/unavailable the
+    decision is still rendered from technicals+sentiment, but the output
+    carries an explicit data_status/missing_fields/notes so callers never
+    mistake a data-shortfall state for a real risk-reducing signal.
     """
     technicals = state.get("technicals", {})
     sentiment = state.get("sentiment", {})
     fundamentals = state.get("fundamentals", {})
+    snapshot = state.get("snapshot", {}) if isinstance(state, dict) else {}
 
     # Extract signals (default to neutral if missing).
     tech_signals = [
@@ -84,7 +90,8 @@ def council_decision_node(state: dict) -> dict:
     # Fundamentals: 25% (no signals yet, placeholder).
     # (could add fundamentals-based signals here in future iterations).
 
-    # Render decision.
+    # Render decision. Missing fundamentals contribute no vote; they do not
+    # push the decision toward BUY/SELL.
     if bullish_score > bearish_score:
         decision = "BUY"
     elif bearish_score > bullish_score:
@@ -92,8 +99,41 @@ def council_decision_node(state: dict) -> dict:
     else:
         decision = "HOLD"
 
+    # Propagate an organized data-status so the caller can tell a complete
+    # view apart from a partial/unavailable one.
+    raw_status = None
+    if isinstance(fundamentals, dict):
+        raw_status = fundamentals.get("status")
+    if raw_status is None and isinstance(snapshot, dict):
+        raw_status = snapshot.get("data_status")
+
+    if raw_status in ("complete", "partial", "unavailable", "empty"):
+        data_status = raw_status
+    else:
+        data_status = "unknown"
+
+    if isinstance(fundamentals, dict) and fundamentals.get("missing_fields") is not None:
+        missing_fields = list(fundamentals.get("missing_fields") or [])
+    elif isinstance(snapshot, dict) and snapshot.get("missing_fields") is not None:
+        missing_fields = list(snapshot.get("missing_fields") or [])
+    else:
+        missing_fields = []
+
+    if data_status == "complete":
+        data_note = "fundamentals complete"
+    elif data_status == "partial":
+        data_note = f"fundamentals partial (missing: {', '.join(missing_fields)})"
+    elif data_status in ("unavailable", "empty"):
+        data_note = f"fundamentals unavailable (missing: {', '.join(missing_fields)})"
+    else:
+        data_note = "fundamentals status unknown"
+
+    reflection = f"Technicals: {tech_signals}, Sentiment: {sent_signal}, {data_note}"
+
     return {
         "council_decision": decision,
         "risk_pct": 2.0,
-        "reflection_context": f"Technicals: {tech_signals}, Sentiment: {sent_signal}",
+        "reflection_context": reflection,
+        "data_status": data_status,
+        "missing_fields": missing_fields,
     }
