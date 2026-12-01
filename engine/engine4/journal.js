@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const config = require('./config');
+const { atomicWriteJson, readJsonWithBackup } = require('../atomic_json');
 
 function ensureDirs() {
   for (const p of Object.values(config.PATHS)) {
@@ -59,27 +60,41 @@ function audit(event_type, payload) {
   return row;
 }
 
+function defaultState() {
+  return {
+    version: 1,
+    strategy_version: config.STRATEGY_VERSION,
+    open_positions: {}, // symbol -> position
+    pending_signals: {}, // symbol -> signal awaiting next open
+    seen_signal_ids: [],
+    seen_trade_ids: [],
+    notified_event_ids: [],
+    equity: config.INITIAL_CAPITAL,
+    peak_equity: config.INITIAL_CAPITAL,
+    max_drawdown: 0,
+    last_bar_ts: {}, // symbol -> last processed closed bar open time
+    paused: false,
+    pause_reason: null,
+  };
+}
+
+function validateState(value) {
+  return (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    typeof value.equity === 'number' &&
+    typeof value.open_positions === 'object' &&
+    value.open_positions !== null &&
+    typeof value.pending_signals === 'object' &&
+    value.pending_signals !== null &&
+    Array.isArray(value.notified_event_ids)
+  );
+}
+
 function loadState() {
   ensureDirs();
-  const p = statePath();
-  if (!fs.existsSync(p)) {
-    return {
-      version: 1,
-      strategy_version: config.STRATEGY_VERSION,
-      open_positions: {}, // symbol -> position
-      pending_signals: {}, // symbol -> signal awaiting next open
-      seen_signal_ids: [],
-      seen_trade_ids: [],
-      notified_event_ids: [],
-      equity: config.INITIAL_CAPITAL,
-      peak_equity: config.INITIAL_CAPITAL,
-      max_drawdown: 0,
-      last_bar_ts: {}, // symbol -> last processed closed bar open time
-      paused: false,
-      pause_reason: null,
-    };
-  }
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
+  return readJsonWithBackup(statePath(), defaultState(), { validate: validateState });
 }
 
 function saveState(state) {
@@ -90,7 +105,11 @@ function saveState(state) {
       state[key] = state[key].slice(-3000);
     }
   }
-  fs.writeFileSync(statePath(), JSON.stringify(state, null, 2), 'utf8');
+  // Atomic write with previous-value backup (engine/atomic_json.js), the
+  // same helper used by every other engine state file. A crash mid-write
+  // leaves either the old or new complete state, never a truncated file;
+  // a corrupt primary falls back to the .bak copy on next load.
+  atomicWriteJson(statePath(), state, { validate: validateState });
 }
 
 function hasSeen(state, listKey, id) {
@@ -155,4 +174,5 @@ module.exports = {
   tradePath,
   equityPath,
   statePath,
+  defaultState,
 };

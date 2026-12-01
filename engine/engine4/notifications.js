@@ -143,7 +143,12 @@ async function notifyDataIssue(symbol, issue, state) {
     'Action:',
     'SIGNAL GENERATION PAUSED',
   ].join('\n');
-  return sendTelegram(text, `data:${symbol}:${issue}:${Date.now()}`, state);
+  // Stable per-day event id so the dedupe in sendTelegram can work:
+  // the same (symbol, issue) alerts at most once per UTC day instead of
+  // on every forward-test run. Previously Date.now() made every call a
+  // new id, so the check never deduplicated.
+  const day = new Date().toISOString().slice(0, 10);
+  return sendTelegram(text, `data:${symbol}:${issue}:${day}`, state);
 }
 
 module.exports = {
