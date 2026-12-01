@@ -179,6 +179,7 @@ async function runReplay(barsBySymbol, opts = {}) {
         seen_signal_ids: [],
         seen_trade_ids: [],
         notified_event_ids: [],
+        pending_notifications: [],
         equity: config.INITIAL_CAPITAL,
         peak_equity: config.INITIAL_CAPITAL,
         max_drawdown: 0,
@@ -189,6 +190,11 @@ async function runReplay(barsBySymbol, opts = {}) {
     : journal.loadState();
 
   journal.audit('SYSTEM_RESTART', { mode: 'REPLAY', equity: state.equity });
+  if (opts.notify === true) {
+    // Deliver outbox entries that became due before new signals.
+    await notifications.retryPendingNotifications(state);
+    journal.saveState(state);
+  }
 
   for (const symbol of config.SYMBOLS) {
     const bars = barsBySymbol[symbol] || [];

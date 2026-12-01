@@ -3,33 +3,185 @@
 const config = require('./config');
 const journal = require('./journal');
 
-async function sendTelegram(text, eventId, state) {
-  if (eventId && journal.hasSeen(state, 'notified_event_ids', eventId)) {
-    return { skipped: true, reason: 'duplicate' };
+// Telegram outbox constants. Retry is bounded and excludes permanent failures.
+const RETRY_BASE_MS = 60 * 1000; // 1m, matches core engine outbox
+const RETRY_MAX_MS = 6 * 60 * 60 * 1000; // 6h cap
+const SEND_TIMEOUT_MS = 10 * 1000;
+
+function retryDelayMs(attempts) {
+  const exponent = Math.max(0, Math.min(30, Number(attempts) - 1));
+  return Math.min(RETRY_BASE_MS * (2 ** exponent), RETRY_MAX_MS);
+}
+
+function isTransientStatus(status) {
+  return status === 408 || status === 429 || (typeof status === 'number' && status >= 500 && status < 600);
+}
+
+function isPermanentStatus(status) {
+  return typeof status === 'number' && status >= 400 && status < 500 && !isTransientStatus(status);
+}
+
+// Classify a non-success response. Success is only res.ok && body.ok === true.
+// HTTP 200 with ok:false is a confirmed logical rejection (permanent).
+// Missing/unreadable body or transport problems are transient (retry; may duplicate).
+function classifyFailure(status, body, resOk) {
+  if (typeof status === 'number' && status !== 0) {
+    if (isTransientStatus(status)) return 'transient';
+    if (isPermanentStatus(status)) return 'permanent';
   }
+  if (resOk && body && typeof body === 'object' && body.ok === false) return 'permanent';
+  return 'transient';
+}
+
+function resolveFetch(opts) {
+  if (opts && typeof opts.fetch === 'function') return opts.fetch;
+  if (opts && typeof opts.fetchImpl === 'function') return opts.fetchImpl;
+  return globalThis.fetch;
+}
+
+function resolveNow(opts) {
+  if (opts && typeof opts.now === 'function') return opts.now();
+  if (opts && typeof opts.now === 'number') return opts.now;
+  return Date.now();
+}
+
+function persist(state, opts) {
+  if (opts && typeof opts.save === 'function') return opts.save(state);
+  return journal.saveState(state);
+}
+
+function candidateSignal() {
+  try {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return AbortSignal.timeout(SEND_TIMEOUT_MS);
+    }
+  } catch (_) { /* fall through */ }
+  return undefined;
+}
+
+// Attempt delivery for an already-queued pending entry. Mutates the entry,
+// persists the attempt before the network call, and resolves the outcome:
+// success removes the entry and marks the event seen; transient keeps the
+// entry with backoff; permanent removes the entry, marks the event seen
+// to avoid an infinite requeue loop, and audits the terminal failure.
+async function attemptDelivery(entry, state, opts) {
   const token = process.env[config.TELEGRAM.tokenEnv];
   const chatId = process.env[config.TELEGRAM.chatIdEnv];
   if (!token || !chatId) {
-    // Offline / test mode: audit only
-    journal.audit('TELEGRAM_SKIPPED', { event_id: eventId, preview: text.slice(0, 200) });
-    if (eventId) journal.markSeen(state, 'notified_event_ids', eventId);
-    return { skipped: true, reason: 'no_credentials' };
+    journal.audit('TELEGRAM_QUEUED', {
+      event_id: entry.event_id,
+      preview: (entry.text || '').slice(0, 200),
+      reason: 'no_credentials',
+    });
+    return { skipped: true, reason: 'no_credentials', queued: true, event_id: entry.event_id };
   }
-  const url = `https://api.telegram.org/bot${token}/sendMessage`;
+
+  const nowMs = resolveNow(opts);
+  entry.attempts = Math.max(0, Number(entry.attempts) || 0) + 1;
+  entry.lastAttemptAt = new Date(nowMs).toISOString();
+  entry.nextAttemptAt = new Date(nowMs + retryDelayMs(entry.attempts)).toISOString();
+
+  // Persist attempts + backoff before the network request.
   try {
-    const res = await fetch(url, {
+    persist(state, opts);
+  } catch (err) {
+    journal.audit('TELEGRAM_SAVE_FAIL', { event_id: entry.event_id, error: String(err.message || err) });
+    return { ok: false, error: String(err.message || err), event_id: entry.event_id, save_failed: true };
+  }
+
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
+  const fetchFn = resolveFetch(opts);
+  let res;
+  let body;
+  try {
+    if (typeof fetchFn !== 'function') throw new Error('no fetch implementation available');
+    res = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+      body: JSON.stringify({ chat_id: chatId, text: entry.text, parse_mode: 'HTML' }),
+      signal: candidateSignal(),
     });
-    const body = await res.json().catch(() => ({}));
-    journal.audit('TELEGRAM_SENT', { event_id: eventId, ok: res.ok, body });
-    if (eventId) journal.markSeen(state, 'notified_event_ids', eventId);
-    return { ok: res.ok, body };
   } catch (err) {
-    journal.audit('TELEGRAM_FAIL', { event_id: eventId, error: String(err.message || err) });
-    return { ok: false, error: String(err.message || err) };
+    journal.audit('TELEGRAM_FAIL', { event_id: entry.event_id, error: String(err.message || err), transient: true });
+    try { persist(state, opts); } catch (_) { /* best effort; entry already persisted */ }
+    return { ok: false, error: String(err.message || err), event_id: entry.event_id, transient: true };
   }
+
+  body = await res.json().catch(() => ({}));
+  const status = typeof res.status === 'number' ? res.status : (res.ok ? 200 : undefined);
+  if (res.ok && body && body.ok === true) {
+    journal.audit('TELEGRAM_SENT', { event_id: entry.event_id, ok: true, body });
+    if (entry.event_id) journal.markSeen(state, 'notified_event_ids', entry.event_id);
+    journal.removePendingNotification(state, entry.event_id);
+    try { persist(state, opts); } catch (_) { /* best effort */ }
+    return { ok: true, body, event_id: entry.event_id };
+  }
+
+  const kind = classifyFailure(status, body, res.ok);
+  if (kind === 'permanent') {
+    // Permanent (e.g. 400) failures are never retried automatically. We
+    // drop the pending entry and mark the event seen to avoid requeueing
+    // forever, and make the loss explicit in the audit trail. Manual
+    // intervention (fix the payload/chat) is required to re-notify.
+    journal.audit('TELEGRAM_PERMANENT_FAILURE', { event_id: entry.event_id, status: status || null, body: body || {} });
+    if (entry.event_id) journal.markSeen(state, 'notified_event_ids', entry.event_id);
+    journal.removePendingNotification(state, entry.event_id);
+    try { persist(state, opts); } catch (_) { /* best effort */ }
+    return { ok: false, permanent: true, status: status || null, body: body || {}, event_id: entry.event_id };
+  }
+
+  journal.audit('TELEGRAM_FAIL', { event_id: entry.event_id, status: status || null, body: body || {}, transient: true });
+  try { persist(state, opts); } catch (_) { /* best effort */ }
+  return { ok: false, status: status || null, body: body || {}, event_id: entry.event_id, transient: true };
+}
+
+async function sendTelegram(text, eventId, state, opts = {}) {
+  if (eventId && journal.hasSeen(state, 'notified_event_ids', eventId)) {
+    return { skipped: true, reason: 'duplicate', event_id: eventId };
+  }
+  if (eventId && journal.findPendingNotification(state, eventId)) {
+    // Already queued; the retry path owns the next attempt. Do not send twice.
+    return { skipped: true, reason: 'pending_duplicate', event_id: eventId };
+  }
+  if (!eventId) {
+    // Legacy callers without an event id: direct send, still strict success.
+    const entry = { event_id: null, text, status: 'pending', attempts: 0, lastAttemptAt: null, nextAttemptAt: null, createdAt: new Date().toISOString() };
+    return attemptDelivery(entry, state, opts);
+  }
+  const entry = journal.enqueuePendingNotification(state, eventId, text);
+  if (!entry) return { skipped: true, reason: 'duplicate', event_id: eventId };
+
+  // Persist the pending entry before any network call.
+  try {
+    persist(state, opts);
+  } catch (err) {
+    journal.audit('TELEGRAM_SAVE_FAIL', { event_id: entry.event_id, error: String(err.message || err) });
+    return { ok: false, error: String(err.message || err), event_id: entry.event_id, save_failed: true };
+  }
+  return attemptDelivery(entry, state, opts);
+}
+
+async function retryPendingNotifications(state, opts = {}) {
+  const list = (state.pending_notifications || []).filter(
+    (entry) => entry && entry.event_id && typeof entry.text === 'string'
+  );
+  const nowMs = resolveNow(opts);
+  let attempted = 0;
+  let sent = 0;
+  for (const entry of [...list]) {
+    const due = entry.nextAttemptAt ? Date.parse(entry.nextAttemptAt) : NaN;
+    if (Number.isFinite(due) && due > nowMs) continue;
+    // Re-check the entry is still pending (earlier deliveries may have changed state).
+    if (!journal.findPendingNotification(state, entry.event_id)) continue;
+    // Without credentials there is nothing to attempt; keep it queued due.
+    const token = process.env[config.TELEGRAM.tokenEnv];
+    const chatId = process.env[config.TELEGRAM.chatIdEnv];
+    if (!token || !chatId) continue;
+    attempted++;
+    const result = await attemptDelivery(entry, state, opts);
+    if (result && result.ok === true) sent++;
+  }
+  return { attempted, sent };
 }
 
 function fmtPct(x) {
@@ -158,4 +310,12 @@ module.exports = {
   notifyClose,
   notifyDaily,
   notifyDataIssue,
+  retryPendingNotifications,
+  retryDelayMs,
+  isTransientStatus,
+  isPermanentStatus,
+  classifyFailure,
+  RETRY_BASE_MS,
+  RETRY_MAX_MS,
+  SEND_TIMEOUT_MS,
 };
